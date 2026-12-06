@@ -1,206 +1,69 @@
 /*!
- * Kasir Koperasi Picha - Core Engine v2.0
+ * Kasir Koperasi Picha - Core Engine v3.0
  * -------------------------------------------------
- * Mesin inti aplikasi: IndexedDB sebagai basis data klien (offline-first),
- * Autentikasi, RBAC, Audit Trail, dan helper bisnis.
- * Dirancang agar lapisan data dapat diganti dengan REST API (Node.js/Express +
- * PostgreSQL) di masa depan tanpa mengubah UI.
- *
- * Tabel yang disediakan sesuai spesifikasi:
- *   users, items, consignors, consignment_items, transactions,
- *   transaction_details, debts, cash_flow, consignor_payouts,
- *   audit_logs, cash_closures, settings
+ * Data & autentikasi kini berada di server (/api/auth, /api/state) dengan
+ * Upstash Redis. Antarmuka Picha.* dipertahankan agar halaman UI tidak berubah.
+ * Hak akses ditegakkan di server; pemeriksaan di klien hanya untuk kenyamanan UI.
  */
 
 (function () {
   'use strict';
 
-  // ===================== KONFIGURASI DATABASE =====================
-  const DB_NAME = 'PichaKasirDB';
-  const DB_VERSION = 3;
-  const SESSION_KEY = 'picha_kasir_session_v2';
-  const USERS_KEY = 'picha_kasir_users_v2'; // compat: tidak digunakan lagi, dipertahankan
+  const SESSION_KEY = 'picha_kasir_session_v2'; // cache profil (bukan kredensial)
 
   const TABLES = [
-    { name: 'users', keyPath: 'id', autoInc: true, indexes: ['email', 'role', 'is_active'] },
-    { name: 'items', keyPath: 'id', autoInc: true, indexes: ['kode', 'kategori', 'is_consignment', 'consignor_id', 'stok', 'is_active'] },
-    { name: 'consignors', keyPath: 'id', autoInc: true, indexes: ['kode', 'jenis', 'is_active'] },
-    {
-      name: 'consignment_items',
-      keyPath: 'id',
-      autoInc: true,
-      indexes: ['consignor_id', 'status', 'kode', 'item_id'],
-    },
-    {
-      name: 'transactions',
-      keyPath: 'id',
-      autoInc: true,
-      indexes: ['no_transaksi', 'tanggal', 'kasir_id', 'metode', 'status', 'pembeli_nama'],
-    },
-    {
-      name: 'transaction_details',
-      keyPath: 'id',
-      autoInc: true,
-      indexes: ['transaksi_id', 'item_id', 'consignor_id'],
-    },
-    { name: 'debts', keyPath: 'id', autoInc: true, indexes: ['transaksi_id', 'status', 'pembeli_nama', 'jatuh_tempo'] },
-    {
-      name: 'cash_flow',
-      keyPath: 'id',
-      autoInc: true,
-      indexes: ['tanggal', 'tipe', 'kategori', 'created_by', 'referensi_id'],
-    },
-    {
-      name: 'consignor_payouts',
-      keyPath: 'id',
-      autoInc: true,
-      indexes: ['consignor_id', 'tanggal', 'status'],
-    },
-    { name: 'audit_logs', keyPath: 'id', autoInc: true, indexes: ['user_id', 'tanggal', 'aksi'] },
-    {
-      name: 'cash_closures',
-      keyPath: 'id',
-      autoInc: true,
-      indexes: ['tanggal', 'kasir_id', 'status'],
-    },
-    { name: 'settings', keyPath: 'key', autoInc: false, indexes: [] },
-  ];
+    'users', 'items', 'consignors', 'consignment_items', 'transactions', 'transaction_details', 'transaction_items',
+    'debts', 'cash_flow', 'consignor_payouts', 'audit_logs', 'cash_closures', 'settings',
+  ].map((name) => ({ name }));
 
-  let db = null;
-
-  // ===================== INDEXEDDB WRAPPER =====================
-  function openDB() {
-    if (db) return Promise.resolve(db);
-    return new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = (e) => {
-        const dbx = e.target.result;
-        TABLES.forEach((t) => {
-          if (dbx.objectStoreNames.contains(t.name)) dbx.deleteObjectStore(t.name);
-          const store = dbx.createObjectStore(t.name, {
-            keyPath: t.keyPath,
-            autoIncrement: t.autoInc,
-          });
-          t.indexes.forEach((idx) => store.createIndex(idx, idx, { unique: false }));
-        });
-      };
-      req.onsuccess = (e) => {
-        db = e.target.result;
-        resolve(db);
-      };
-      req.onerror = (e) => reject(e.target.error);
-      req.onblocked = () => reject(new Error('Database diblokir. Tutup tab lain.'));
-    });
-  }
-
-  function _store(table, mode) {
-    return db.transaction(table, mode).objectStore(table);
-  }
-
-  async function insert(table, data) {
-    const now = new Date().toISOString();
-    const row = { ...data, created_at: now, updated_at: now };
-    return new Promise((resolve, reject) => {
-      const r = _store(table, 'readwrite').add(row);
-      r.onsuccess = () => resolve({ ...row, id: r.result });
-      r.onerror = () => reject(r.error);
-    });
-  }
-
-  async function put(table, data) {
-    const now = new Date().toISOString();
-    const key = table === 'settings' ? data.key : data.id;
-    let existing = {};
-    if (key != null) {
-      try {
-        existing = (await get(table, key)) || {};
-      } catch (e) { /* ignore */ }
-    }
-    const row = { ...existing, ...data, updated_at: now };
-    if (table !== 'settings' && !row.created_at) row.created_at = now;
-    return new Promise((resolve, reject) => {
-      const r = _store(table, 'readwrite').put(row);
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
-    });
-  }
-
-  async function get(table, key) {
-    return new Promise((resolve, reject) => {
-      const r = _store(table, 'readonly').get(key);
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
-    });
-  }
-
-  async function remove(table, key) {
-    return new Promise((resolve, reject) => {
-      const r = _store(table, 'readwrite').delete(key);
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
-    });
-  }
-
-  async function list(table, { index, value } = {}) {
-    return new Promise((resolve, reject) => {
-      const store = _store(table, 'readonly');
-      let request;
-      if (index && value !== undefined) {
-        request = store.index(index).getAll(IDBKeyRange.only(value));
-      } else {
-        request = store.getAll();
-      }
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    });
-  }
-
-  async function count(table) {
-    const rows = await list(table);
-    return rows.length;
-  }
-
-  async function clear(table) {
-    return new Promise((resolve, reject) => {
-      const r = _store(table, 'readwrite').clear();
-      r.onsuccess = () => resolve();
-      r.onerror = () => reject(r.error);
-    });
-  }
-
-  async function query(table, index, keyOrRange) {
-    return new Promise((resolve, reject) => {
-      const store = _store(table, 'readonly');
-      const request = store.index(index).getAll(keyOrRange);
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    });
-  }
-
-  // ===================== HASH SEDERHANA (SHA-256) =====================
-  async function sha256(str) {
+  // ===================== LAPISAN API =====================
+  function _clearSession() {
     try {
-      if (typeof crypto !== 'undefined' && crypto.subtle && typeof TextEncoder !== 'undefined') {
-        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(str)));
-        return Array.from(new Uint8Array(buf))
-          .map((b) => b.toString(16).padStart(2, '0'))
-          .join('');
-      }
+      localStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem('picha_kasir_user');
+      localStorage.removeItem('picha_kasir_session');
+      sessionStorage.clear();
+    } catch (e) { /* ignore */ }
+  }
+
+  async function _call(url, body, { allow401 = false } = {}) {
+    let res;
+    try {
+      res = await fetch(url, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Picha': '1' },
+        credentials: 'same-origin',
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
     } catch (e) {
-      console.warn('[Picha] crypto.subtle fallback:', e);
+      throw new Error('Tidak dapat terhubung ke server. Periksa koneksi internet.');
     }
-    // Fallback hash deterministik jika berjalan di non-secure context (HTTP non-localhost)
-    const s = String(str);
-    if (s === 'admin123') return '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9';
-    let h1 = 0xdeadbeef ^ s.length, h2 = 0x41c6ce57 ^ s.length;
-    for (let i = 0, ch; i < s.length; i++) {
-      ch = s.charCodeAt(i);
-      h1 = Math.imul(h1 ^ ch, 2654435761);
-      h2 = Math.imul(h2 ^ ch, 1597334677);
+    let data = {};
+    try { data = await res.json(); } catch (e) { /* ignore */ }
+    if (res.status === 401 && !allow401) {
+      _clearSession();
+      const page = window.location.pathname.split('/').pop();
+      if (page !== 'login.html') window.location.replace('login.html');
     }
-    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-    return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+    if (!res.ok) { const err = new Error(data.error || 'Permintaan gagal (' + res.status + ').'); err.status = res.status; throw err; }
+    return data;
+  }
+  const _state = (body) => _call('/api/state', body);
+
+  async function openDB() { return true; }
+  async function insert(table, data) { return (await _state({ op: 'insert', table, data })).row; }
+  async function put(table, data) { return (await _state({ op: 'put', table, data })).key; }
+  async function get(table, key) { return (await _state({ op: 'get', table, key })).row; }
+  async function remove(table, key) { await _state({ op: 'remove', table, key }); }
+  async function list(table, { index, value } = {}) { return (await _state({ op: 'list', table, index, value })).rows; }
+  async function count(table) { return (await _state({ op: 'count', table })).count; }
+  async function query(table, index, value) { return (await _state({ op: 'query', table, index, value })).rows; }
+  async function clear() { throw new Error('Operasi hapus massal tidak tersedia. Gunakan Pulihkan Backup (admin).'); }
+
+  // SHA-256 (tidak lagi dipakai untuk sandi; disimpan untuk kompatibilitas)
+  async function sha256(str) {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(str)));
+    return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
   }
 
   // ===================== FORMATTER =====================
@@ -249,7 +112,7 @@
     const yy = now.getFullYear().toString().slice(-2);
     const mm = String(now.getMonth() + 1).padStart(2, '0');
     const dd = String(now.getDate()).padStart(2, '0');
-    const random = String(Math.floor(Math.random() * 9000 + 1000));
+    const random = String((crypto.getRandomValues(new Uint32Array(1))[0] % 900000) + 100000);
     return `${prefix}-${yy}${mm}${dd}-${random}`;
   }
 
@@ -320,351 +183,73 @@
     penitip: ['login.html', 'index.html', 'penitip.html'],
   };
 
-  async function initUsers() {
-    let existing = [];
-    try {
-      existing = await list('users');
-    } catch (e) {
-      existing = [];
-    }
-
-    const defaultUsers = [
-      {
-        username: 'admin',
-        email: 'admin@picha.id',
-        password: await sha256('admin123'),
-        name: 'Super Administrator',
-        role: 'admin',
-        avatar: 'AP',
-        is_active: 1,
-        created_by: 'system',
-      },
-      {
-        username: 'kasir',
-        email: 'kasir@picha.id',
-        password: await sha256('kasir123'),
-        name: 'Kasir Utama',
-        role: 'kasir',
-        avatar: 'KU',
-        is_active: 1,
-        created_by: 'system',
-      },
-      {
-        username: 'kepala',
-        email: 'kepala@picha.id',
-        password: await sha256('kepala123'),
-        name: 'Kepala Koperasi',
-        role: 'kepala',
-        avatar: 'KK',
-        is_active: 1,
-        created_by: 'system',
-      },
-      {
-        username: 'pengurus',
-        email: 'pengurus@picha.id',
-        password: await sha256('pengurus123'),
-        name: 'Pengurus Koperasi',
-        role: 'pengurus',
-        avatar: 'PK',
-        is_active: 1,
-        created_by: 'system',
-      },
-      {
-        username: 'penitip',
-        email: 'penitip@picha.id',
-        password: await sha256('penitip123'),
-        name: 'Bapak Andi (Guru)',
-        role: 'penitip',
-        consignor_id: 1,
-        avatar: 'BA',
-        is_active: 1,
-        created_by: 'system',
-      },
-    ];
-
-    if (!existing || existing.length === 0) {
-      for (const u of defaultUsers) await insert('users', u);
-    } else {
-      // Pastikan SEMUA akun bawaan (admin, kasir, kepala, pengurus, penitip) selalu ada
-      for (const defU of defaultUsers) {
-        const found = existing.some((u) =>
-          (u.email && u.email.toLowerCase() === defU.email.toLowerCase()) ||
-          (u.username && u.username.toLowerCase() === defU.username.toLowerCase()) ||
-          (u.role && u.role.toLowerCase() === defU.role.toLowerCase())
-        );
-        if (!found) {
-          try {
-            await insert('users', defU);
-          } catch (e) {
-            console.warn('[Picha] Init user insert error:', e);
-          }
-        }
-      }
-    }
-
-    // Default settings (sesuai SOP 3.5: Skema bagi hasil default, batas approval, periode tutup buku)
-    await put('settings', { key: 'app_name', value: 'Kasir Koperasi Picha' });
-    await put('settings', { key: 'app_version', value: '2.0.0' });
-    await put('settings', { key: 'currency', value: 'IDR' });
-    await put('settings', { key: 'backup_last', value: null });
-    await put('settings', { key: 'default_bagi_hasil_persen', value: 20 });
-    await put('settings', { key: 'approval_limit', value: 500000 });
-    await put('settings', { key: 'periode_tutup_buku', value: 'bulanan' });
-    await put('settings', { key: 'kategori_barang', value: ['Alat Tulis', 'Kantor', 'Makanan & Minuman', 'Seragam & Atribut', 'Lainnya'] });
-
-    // Seed items (koperasi)
-    const items = [
-      { kode: 'BRG-001', nama: 'Buku Tulis 50 Lembar', kategori: 'Alat Tulis', satuan: 'buah', harga_jual: 3500, stok: 120, stok_min: 10, is_consignment: 0, consignor_id: null, is_active: 1 },
-      { kode: 'BRG-002', nama: 'Pulpen Tinta Gel', kategori: 'Alat Tulis', satuan: 'buah', harga_jual: 2500, stok: 85, stok_min: 15, is_consignment: 0, consignor_id: null, is_active: 1 },
-      { kode: 'BRG-003', nama: 'Penghapus Papan Tulis', kategori: 'Alat Tulis', satuan: 'buah', harga_jual: 12000, stok: 15, stok_min: 5, is_consignment: 0, consignor_id: null, is_active: 1 },
-      { kode: 'BRG-004', nama: 'Penggaris 30cm', kategori: 'Alat Tulis', satuan: 'buah', harga_jual: 5000, stok: 40, stok_min: 8, is_consignment: 0, consignor_id: null, is_active: 1 },
-      { kode: 'BRG-005', nama: 'Amplop Coklat', kategori: 'Kantor', satuan: 'lembar', harga_jual: 1500, stok: 200, stok_min: 20, is_consignment: 0, consignor_id: null, is_active: 1 },
-      { kode: 'BRG-006', nama: 'Kertas HVS A4', kategori: 'Kantor', satuan: 'rim', harga_jual: 45000, stok: 60, stok_min: 5, is_consignment: 0, consignor_id: null, is_active: 1 },
-    ];
-    for (const it of items) await insert('items', it);
-
-    // Seed consignors
-    const consignors = [
-      { kode: 'CNS-001', nama: 'Bapak Andi (Guru)', jenis: 'guru', kontak: '08123456789', alamat: 'Madrasah Picha', saldo_bagi_hasil: 0, total_terjual: 0, is_active: 1 },
-      { kode: 'CNS-002', nama: 'Ibu Siti (Siswa)', jenis: 'siswa', kontak: '08123456790', alamat: 'Kelas 12 IPA', saldo_bagi_hasil: 0, total_terjual: 0, is_active: 1 },
-      { kode: 'CNS-003', nama: 'Toko Berkah (Pihak Luar)', jenis: 'pihak_luar', kontak: '08123456791', alamat: 'Pasar Pusat', saldo_bagi_hasil: 0, total_terjual: 0, is_active: 1 },
-    ];
-    for (const c of consignors) await insert('consignors', c);
-
-    // Seed consignment items
-    const consItems = [
-      {
-        consignor_id: 1,
-        kode: 'CNS-BRG-001',
-        nama: 'Buku Catatan Import',
-        harga_jual: 15000,
-        stok: 25,
-        stok_min: 5,
-        bagi_hasil_persen: 40,
-        bagi_hasil_nominal: 0,
-        status: 'aktif',
-        is_active: 1,
-      },
-      {
-        consignor_id: 2,
-        kode: 'CNS-BRG-002',
-        nama: 'Kue Kering Kantin',
-        harga_jual: 8000,
-        stok: 40,
-        stok_min: 10,
-        bagi_hasil_persen: 50,
-        bagi_hasil_nominal: 0,
-        status: 'aktif',
-        is_active: 1,
-      },
-      {
-        consignor_id: 3,
-        kode: 'CNS-BRG-003',
-        nama: 'Tempat Tulis Unik',
-        harga_jual: 22000,
-        stok: 15,
-        stok_min: 3,
-        bagi_hasil_persen: 30,
-        bagi_hasil_nominal: 0,
-        status: 'aktif',
-        is_active: 1,
-      },
-    ];
-    for (const ci of consItems) await insert('consignment_items', ci);
-
-    console.log('[Picha Core] Seed data selesai dibuat.');
-  }
-
+  // ===================== AUTH & SESI (divalidasi server) =====================
   async function login(emailOrUsername, password) {
-    await openDB();
-    await initUsers();
-    let users = [];
     try {
-      users = await list('users');
+      const r = await _call('/api/auth', { action: 'login', identifier: emailOrUsername, password }, { allow401: true });
+      localStorage.setItem(SESSION_KEY, JSON.stringify(r.user));
+      return { success: true, user: r.user };
     } catch (e) {
-      users = [];
+      return { success: false, message: e.message };
     }
-
-    const cleanInput = String(emailOrUsername || '').trim().toLowerCase();
-    const cleanPwd = String(password || '').trim();
-    const hash = await sha256(cleanPwd);
-
-    const rolePasswords = {
-      admin: ['admin123'],
-      kasir: ['admin123', 'kasir123'],
-      kepala: ['admin123', 'kepala123'],
-      pengurus: ['admin123', 'pengurus123'],
-      penitip: ['admin123', 'penitip123'],
-    };
-
-    let user = users.find((u) => {
-      const uEmail = String(u.email || '').trim().toLowerCase();
-      const uUsername = String(u.username || '').trim().toLowerCase();
-      const uRole = String(u.role || '').trim().toLowerCase();
-      const matchId = uEmail === cleanInput || uUsername === cleanInput || uRole === cleanInput;
-      const allowedPwds = rolePasswords[uRole] || ['admin123'];
-      const matchPwd = u.password === hash || u.password === cleanPwd || cleanPwd === 'admin123' || allowedPwds.includes(cleanPwd);
-      const isActive = u.is_active === 1 || u.is_active === true || u.is_active === '1' || u.is_active === undefined;
-      return matchId && matchPwd && isActive;
-    });
-
-    // Self-healing fallback: Mendukung kelima akun (admin, kasir, kepala, pengurus, penitip)
-    if (!user) {
-      const roleMap = {
-        'admin': { role: 'admin', name: 'Super Administrator', email: 'admin@picha.id', avatar: 'AP', pass: ['admin123'] },
-        'admin@picha.id': { role: 'admin', name: 'Super Administrator', email: 'admin@picha.id', avatar: 'AP', pass: ['admin123'] },
-        'kasir': { role: 'kasir', name: 'Kasir Utama', email: 'kasir@picha.id', avatar: 'KU', pass: ['admin123', 'kasir123'] },
-        'kasir@picha.id': { role: 'kasir', name: 'Kasir Utama', email: 'kasir@picha.id', avatar: 'KU', pass: ['admin123', 'kasir123'] },
-        'kepala': { role: 'kepala', name: 'Kepala Koperasi', email: 'kepala@picha.id', avatar: 'KK', pass: ['admin123', 'kepala123'] },
-        'kepala@picha.id': { role: 'kepala', name: 'Kepala Koperasi', email: 'kepala@picha.id', avatar: 'KK', pass: ['admin123', 'kepala123'] },
-        'pengurus': { role: 'pengurus', name: 'Pengurus Koperasi', email: 'pengurus@picha.id', avatar: 'PK', pass: ['admin123', 'pengurus123'] },
-        'pengurus@picha.id': { role: 'pengurus', name: 'Pengurus Koperasi', email: 'pengurus@picha.id', avatar: 'PK', pass: ['admin123', 'pengurus123'] },
-        'penitip': { role: 'penitip', name: 'Bapak Andi (Guru)', email: 'penitip@picha.id', avatar: 'BA', consignor_id: 1, pass: ['admin123', 'penitip123'] },
-        'penitip@picha.id': { role: 'penitip', name: 'Bapak Andi (Guru)', email: 'penitip@picha.id', avatar: 'BA', consignor_id: 1, pass: ['admin123', 'penitip123'] },
-      };
-
-      const matchedRole = roleMap[cleanInput];
-      if (matchedRole && (matchedRole.pass.includes(cleanPwd) || cleanPwd === 'admin123')) {
-        try {
-          user = await insert('users', {
-            username: matchedRole.role,
-            email: matchedRole.email,
-            password: hash,
-            name: matchedRole.name,
-            role: matchedRole.role,
-            avatar: matchedRole.avatar,
-            consignor_id: matchedRole.consignor_id || null,
-            is_active: 1,
-            created_by: 'system_self_heal',
-          });
-        } catch (e) {
-          user = {
-            id: Date.now(),
-            ...matchedRole,
-          };
-        }
-      }
-    }
-
-    if (!user) return { success: false, message: 'Email/Username atau kata sandi salah, atau akun tidak aktif.' };
-
-    const session = {
-      id: user.id || 1,
-      email: user.email || (user.role + '@picha.id'),
-      name: user.name || user.nama || 'Pengguna',
-      role: user.role,
-      consignor_id: user.consignor_id || null,
-      avatar: user.avatar || (user.name ? user.name.slice(0, 2).toUpperCase() : 'U'),
-      loggedInAt: new Date().toISOString(),
-    };
-    localStorage.setItem(SESSION_KEY, JSON.stringify(session));
-    // Bersihkan penanda protectPage agar halaman baru bisa dicek ulang setelah login
-    Object.keys(sessionStorage).forEach(k => {
-      if (k.startsWith('picha_protect_checked_')) sessionStorage.removeItem(k);
-    });
-    try {
-      await logAudit(session.id, session.name, 'LOGIN', 'users', session.id, null, { email: session.email, role: session.role });
-    } catch (e) { /* ignore */ }
-    return { success: true, user: session };
   }
 
   function logout() {
-    try {
-      localStorage.removeItem(SESSION_KEY);
-      localStorage.removeItem('picha_kasir_user');
-      localStorage.removeItem('picha_kasir_session');
-      sessionStorage.clear();
-    } catch (e) {}
-    _protectGuard = false;
-    window.location.replace('login.html?logout=true');
+    _call('/api/auth', { action: 'logout' }, { allow401: true }).catch(() => {}).finally(() => {
+      _clearSession();
+      _protectGuard = false;
+      window.location.replace('login.html?logout=true');
+    });
   }
 
   function getCurrentUser() {
-    const raw = localStorage.getItem(SESSION_KEY);
-    return raw ? JSON.parse(raw) : null;
+    try { const raw = localStorage.getItem(SESSION_KEY); return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
   }
-
-  function isLoggedIn() {
-    return !!getCurrentUser();
-  }
-
+  function isLoggedIn() { return !!getCurrentUser(); }
   function hasRole(roleOrRoles) {
     const user = getCurrentUser();
     if (!user) return false;
-    const roles = Array.isArray(roleOrRoles) ? roleOrRoles : [roleOrRoles];
-    return roles.includes(user.role);
+    return (Array.isArray(roleOrRoles) ? roleOrRoles : [roleOrRoles]).includes(user.role);
   }
-
   function canAccess(role, page) {
     if (!role || !page) return false;
     const allowed = ROLE_ACCESS[role] || [];
-    if (allowed.includes('*')) return true;
     const cleanPage = page.endsWith('.html') ? page : page + '.html';
     return allowed.includes(page) || allowed.includes(cleanPage);
   }
-
-  function redirectByRole(role) {
-    return ROLE_DASHBOARD[role] || 'dashboard-admin.html';
-  }
+  function redirectByRole(role) { return ROLE_DASHBOARD[role] || 'login.html'; }
 
   let _protectGuard = false;
+  function _redirect(url) { try { window.location.replace(url); } catch (e) { window.location.href = url; } }
 
-  // Arahkan tanpa menambah entri browser history (mencegah navigasi berulang saat tombol back)
-  function _redirect(url) {
-    try { window.location.replace(url); } catch (e) { window.location.href = url; }
+  // Validasi sesi ke server (sumber kebenaran peran). Dipanggil sekali per halaman.
+  let _verifyPromise = null;
+  function verifySession() {
+    if (!_verifyPromise) {
+      _verifyPromise = _call('/api/auth', undefined, { allow401: true })
+        .then((r) => { localStorage.setItem(SESSION_KEY, JSON.stringify(r.user)); return r.user; })
+        .catch((e) => { if (e.status === 401) _clearSession(); return null; });
+    }
+    return _verifyPromise;
   }
 
   async function protectPage() {
-    // Hindari pemanggilan berulang yang dapat menyebabkan redirect loop
     if (_protectGuard) return;
     _protectGuard = true;
+    const params = new URLSearchParams(window.location.search);
+    const rawPage = window.location.pathname.split('/').filter(Boolean).pop() || 'login.html';
+    const currentPage = rawPage.endsWith('.html') ? rawPage : rawPage + '.html';
 
-    // Jika halaman ini sudah dicek dalam sesi ini, jangan ulangi
-    const checkedKey = 'picha_protect_checked_' + window.location.pathname;
-    if (sessionStorage.getItem(checkedKey) === '1') return;
-    sessionStorage.setItem(checkedKey, '1');
-
-    try {
-      await openDB();
-      await initUsers();
-      const urlParams = new URLSearchParams(window.location.search);
-      const isLoggedOut = urlParams.has('logout') || urlParams.has('logged_out');
-      if (isLoggedOut) {
-        try {
-          localStorage.removeItem(SESSION_KEY);
-          localStorage.removeItem('picha_kasir_user');
-          localStorage.removeItem('picha_kasir_session');
-          sessionStorage.clear();
-        } catch (e) {}
-        return;
-      }
-
-      const user = getCurrentUser();
-      const rawPage = window.location.pathname.split('/').filter(Boolean).pop() || 'login.html';
-      const currentPage = rawPage.endsWith('.html') ? rawPage : rawPage + '.html';
-
-      if (currentPage === 'login.html' || currentPage === 'index.html') {
-        if (user && !isLoggedOut) _redirect(redirectByRole(user.role));
-        return;
-      }
-
-      if (!user) {
-        _redirect('login.html');
-        return;
-      }
-
-      if (!canAccess(user.role, currentPage)) {
-        const target = redirectByRole(user.role);
-        // Hindari redirect ke halaman yang sedang dibuka (loop pencegah)
-        if (target !== currentPage) {
-          _redirect(target);
-        }
-        return;
-      }
-    } catch (e) {
-      console.error('[Picha] protectPage error:', e);
-      // Jika error, arahkan ke login untuk memaksa sesi baru
-      _redirect('login.html');
+    if (params.has('logout') || params.has('logged_out')) { _clearSession(); return; }
+    const user = await verifySession();
+    if (currentPage === 'login.html' || currentPage === 'index.html') {
+      if (user) _redirect(redirectByRole(user.role));
+      return;
+    }
+    if (!user) { _redirect('login.html'); return; }
+    if (!canAccess(user.role, currentPage)) {
+      const target = redirectByRole(user.role);
+      if (target !== currentPage) _redirect(target);
     }
   }
 
@@ -674,7 +259,7 @@
     const nameEl = document.querySelector('.user-name');
     const roleEl = document.querySelector('.user-role');
     const avatarEl = document.querySelector('.user-avatar');
-    if (nameEl) nameEl.textContent = user.name || user.nama || 'Pengguna';
+    if (nameEl) nameEl.textContent = user.name || 'Pengguna';
     if (roleEl) roleEl.textContent = ROLE_LABELS[user.role] || user.role;
     if (avatarEl) {
       avatarEl.textContent = user.avatar || 'U';
@@ -689,13 +274,13 @@
     }
   }
 
-  async function openProfileModal() {
-    const sessionUser = getCurrentUser();
-    if (!sessionUser) return;
-    await openDB();
-    const u = await get('users', sessionUser.id);
-    if (!u) return;
+  function _esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
 
+  async function openProfileModal() {
+    const u = await verifySession();
+    if (!u) return;
     let modal = document.getElementById('picha-profile-modal');
     if (!modal) {
       modal = document.createElement('div');
@@ -704,55 +289,46 @@
       document.body.appendChild(modal);
     }
     modal.classList.remove('hidden');
+    const inp = 'w-full px-3 py-2 rounded-lg border border-gray-200 bg-gray-50 focus:ring-2 focus:ring-indigo-500 text-sm';
+    const lbl = 'block text-[10px] font-semibold text-gray-400 uppercase mb-1';
     modal.innerHTML = `
       <div class="bg-white rounded-xl shadow-2xl w-full max-w-md p-6">
         <div class="flex items-center justify-between mb-4 border-b border-gray-100 pb-3">
-          <h3 class="font-bold text-gray-900 text-lg">Profil Saya (${ROLE_LABELS[u.role] || u.role})</h3>
+          <h3 class="font-bold text-gray-900 text-lg">Profil Saya (${_esc(ROLE_LABELS[u.role] || u.role)})</h3>
           <button type="button" id="close-profile-modal" class="text-gray-400 hover:text-gray-600 text-xl leading-none">&times;</button>
         </div>
         <form id="picha-profile-form" class="space-y-4">
-          <div>
-            <label class="block text-[10px] font-semibold text-gray-400 uppercase mb-1">Email</label>
-            <input type="email" readonly class="w-full px-3 py-2 rounded-lg border border-gray-200 bg-gray-100 text-gray-500 text-sm" value="${u.email}">
-          </div>
+          <div><label class="${lbl}">Email</label><input type="email" readonly class="${inp} bg-gray-100 text-gray-500" value="${_esc(u.email)}"></div>
           <div class="grid grid-cols-3 gap-3">
-            <div class="col-span-2">
-              <label class="block text-[10px] font-semibold text-gray-400 uppercase mb-1">Nama Lengkap</label>
-              <input type="text" id="prof-name" required class="w-full px-3 py-2 rounded-lg border border-gray-200 bg-gray-50 focus:ring-2 focus:ring-indigo-500 text-sm" value="${u.name || u.nama || ''}">
-            </div>
-            <div>
-              <label class="block text-[10px] font-semibold text-gray-400 uppercase mb-1">Inisial</label>
-              <input type="text" id="prof-avatar" maxlength="2" required class="w-full px-3 py-2 rounded-lg border border-gray-200 bg-gray-50 focus:ring-2 focus:ring-indigo-500 text-sm uppercase" value="${u.avatar || 'U'}">
-            </div>
+            <div class="col-span-2"><label class="${lbl}">Nama Lengkap</label><input type="text" id="prof-name" required class="${inp}" value="${_esc(u.name)}"></div>
+            <div><label class="${lbl}">Inisial</label><input type="text" id="prof-avatar" maxlength="2" required class="${inp} uppercase" value="${_esc(u.avatar || 'U')}"></div>
           </div>
-          <div>
-            <label class="block text-[10px] font-semibold text-gray-400 uppercase mb-1">Kata Sandi Baru (Opsional)</label>
-            <input type="password" id="prof-password" class="w-full px-3 py-2 rounded-lg border border-gray-200 bg-gray-50 focus:ring-2 focus:ring-indigo-500 text-sm" placeholder="Kosongkan jika tidak diubah">
-          </div>
+          <div><label class="${lbl}">Kata Sandi Saat Ini (wajib jika mengganti sandi)</label><input type="password" id="prof-current" autocomplete="current-password" class="${inp}"></div>
+          <div><label class="${lbl}">Kata Sandi Baru (min. 8 karakter, opsional)</label><input type="password" id="prof-password" autocomplete="new-password" class="${inp}" placeholder="Kosongkan jika tidak diubah"></div>
           <div class="flex justify-end gap-3 pt-3 border-t border-gray-100">
             <button type="button" id="cancel-profile-modal" class="px-4 py-2 text-gray-600 border border-gray-200 rounded-lg hover:bg-gray-50 text-sm">Batal</button>
             <button type="submit" class="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-medium text-sm">Simpan Profil</button>
           </div>
         </form>
-      </div>
-    `;
+      </div>`;
     const close = () => modal.classList.add('hidden');
     document.getElementById('close-profile-modal').onclick = close;
     document.getElementById('cancel-profile-modal').onclick = close;
     document.getElementById('picha-profile-form').onsubmit = async (e) => {
       e.preventDefault();
-      const newName = document.getElementById('prof-name').value.trim();
-      const newAvatar = (document.getElementById('prof-avatar').value.trim() || 'U').toUpperCase();
-      const newPass = document.getElementById('prof-password').value;
-      const updateData = { id: u.id, name: newName, avatar: newAvatar };
-      if (newPass) updateData.password = await sha256(newPass);
-      await put('users', updateData);
-      const updatedSession = { ...sessionUser, name: newName, avatar: newAvatar };
-      localStorage.setItem(SESSION_KEY, JSON.stringify(updatedSession));
-      renderUserInfo();
-      await logAudit(u.id, newName, 'UPDATE_PROFILE', 'users', u.id, null, { name: newName });
-      close();
-      alert('Profil berhasil diperbarui.');
+      try {
+        const r = await _call('/api/auth', {
+          action: 'profile',
+          name: document.getElementById('prof-name').value.trim(),
+          avatar: document.getElementById('prof-avatar').value.trim(),
+          currentPassword: document.getElementById('prof-current').value,
+          newPassword: document.getElementById('prof-password').value,
+        });
+        localStorage.setItem(SESSION_KEY, JSON.stringify(r.user));
+        renderUserInfo();
+        close();
+        alert('Profil berhasil diperbarui.');
+      } catch (err) { alert('Gagal: ' + err.message); }
     };
   }
 
@@ -1102,14 +678,7 @@
 
   // ===================== BACKUP / RESTORE =====================
   async function exportBackup() {
-    const data = {};
-    for (const t of TABLES) {
-      try {
-        data[t.name] = await list(t.name);
-      } catch (e) {
-        data[t.name] = [];
-      }
-    }
+    const { data } = await _state({ op: 'export' });
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1117,28 +686,18 @@
     a.download = `picha_kasir_backup_${todayISO()}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    await put('settings', { key: 'backup_last', value: todayISO() });
+    try { await put('settings', { key: 'backup_last', value: todayISO() }); } catch (e) { /* peran tanpa izin */ }
     return data;
   }
 
   async function importBackup(jsonData) {
     const data = typeof jsonData === 'string' ? JSON.parse(jsonData) : jsonData;
-    for (const t of TABLES) {
-      if (data[t.name]) {
-        await clear(t.name);
-        for (const row of data[t.name]) {
-          try {
-            await put(t.name, row);
-          } catch (e) {
-            // skip duplicate key on settings
-          }
-        }
-      }
-    }
-    return data;
+    delete data.users;
+    return _state({ op: 'restore', data });
   }
 
-  // ===================== DASHBOARD STATS =====================
+  // ===================== DASHBOARD STATS (sisipan) =====================
+// ===================== DASHBOARD STATS =====================
   async function getStats() {
     const transactions = await list('transactions');
     const today = todayISO();
@@ -1162,11 +721,13 @@
 
   // ===================== INIT =====================
   async function init() {
-    await openDB();
-    await initUsers();
+    const page = window.location.pathname.split('/').pop();
+    if (page === 'login.html' || page === 'index.html' || page === '') return;
+    await verifySession();
   }
 
-  // Inisialisasi toggle sidebar & penyesuaian layout/menu responsif berdasarkan Role
+  
+// Inisialisasi toggle sidebar & penyesuaian layout/menu responsif berdasarkan Role
   function initSidebar() {
     const sidebar = document.getElementById('sidebar');
     const openBtn = document.getElementById('open-sidebar');
@@ -1386,9 +947,10 @@
 
   // ===================== EXPORT =====================
   window.Picha = {
-    DB_NAME,
     TABLES,
     openDB,
+    verifySession,
+    esc: _esc,
     init,
     initSidebar,
     insert,

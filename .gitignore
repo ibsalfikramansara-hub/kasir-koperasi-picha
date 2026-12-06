@@ -49,3 +49,6 @@ desktop.ini
 .output
 dist/
 build/
+
+# Data lokal pengembangan
+.data/

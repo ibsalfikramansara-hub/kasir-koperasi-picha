@@ -361,7 +361,7 @@
             async function loadKasirStats() {
                 const today = Picha.todayISO();
                 const txs = await Picha.list('transactions');
-                const todayTx = txs.filter(t => (t.tanggal || '').slice(0, 10) === today && t.status !== 'batal');
+                const todayTx = txs.filter(t => (t.tanggal || '').slice(0, 10) === today && t.status !== 'dibatalkan');
                 const totalPenjualan = todayTx.reduce((s, t) => s + (parseFloat(t.total) || 0), 0);
                 const cf = await Picha.getCashFlow();
                 const todayCf = cf.filter(r => (r.tanggal || '').slice(0, 10) === today && r.tipe === 'masuk' && (r.kategori === 'penjualan_tunai' || r.kategori === 'pelunasan_hutang'));
@@ -625,7 +625,7 @@
                         txs.slice(0, 30).forEach(t => {
                             const el = document.createElement('div');
                             el.className = 'flex flex-col sm:flex-row sm:justify-between sm:items-center p-3 border-b border-gray-50 gap-2';
-                            const badgeCls = t.status === 'lunas' ? 'bg-green-100 text-green-700' : t.status === 'lunas_sebagian' ? 'bg-amber-100 text-amber-700' : t.status === 'batal' ? 'bg-gray-200 text-gray-600' : 'bg-red-100 text-red-700';
+                            const badgeCls = t.status === 'lunas' ? 'bg-green-100 text-green-700' : t.status === 'lunas_sebagian' ? 'bg-amber-100 text-amber-700' : t.status === 'dibatalkan' ? 'bg-gray-200 text-gray-600' : 'bg-red-100 text-red-700';
                             el.innerHTML = `
                                 <div>
                                     <div class="text-sm font-medium text-gray-900">${t.no_transaksi}</div>
@@ -635,10 +635,10 @@
                                 </div>
                                 <div class="flex items-center gap-3 self-end sm:self-center">
                                     <div class="text-right">
-                                        <div class="text-sm font-bold text-gray-900 ${t.status === 'batal' ? 'line-through text-gray-400' : ''}">${Picha.formatRupiah(t.total)}</div>
+                                        <div class="text-sm font-bold text-gray-900 ${t.status === 'dibatalkan' ? 'line-through text-gray-400' : ''}">${Picha.formatRupiah(t.total)}</div>
                                         <span class="text-[10px] px-2 py-0.5 rounded-full ${badgeCls}">${(t.status || '').replace('_', ' ')}</span>
                                     </div>
-                                    ${t.status !== 'batal' ? `<button onclick="voidTransaksi(${t.id}, '${t.no_transaksi}')" class="px-2.5 py-1 text-[10px] font-semibold bg-rose-50 text-rose-600 border border-rose-200 rounded-lg hover:bg-rose-100">Batalkan</button>` : ''}
+                                    ${t.status !== 'dibatalkan' ? `<button onclick="voidTransaksi(${t.id}, '${t.no_transaksi}')" class="px-2.5 py-1 text-[10px] font-semibold bg-rose-50 text-rose-600 border border-rose-200 rounded-lg hover:bg-rose-100">Batalkan</button>` : ''}
                                 </div>
                             `;
                             elHistoryList.appendChild(el);
@@ -715,7 +715,7 @@
 
             window.openDailyRecapModal = async () => {
                 const today = Picha.todayISO();
-                const txs = (await Picha.list('transactions')).filter(t => (t.tanggal || '').slice(0, 10) === today && t.status !== 'batal');
+                const txs = (await Picha.list('transactions')).filter(t => (t.tanggal || '').slice(0, 10) === today && t.status !== 'dibatalkan');
                 const txIds = new Set(txs.map(t => t.id));
                 const details = (await Picha.list('transaction_items')).filter(d => txIds.has(d.transaksi_id));
 
@@ -941,6 +941,7 @@
 
             function printReceipt(data) {
                 const win = window.open('', '_blank');
+                if (!win) { alert('Transaksi tersimpan. Pop-up struk diblokir browser; izinkan pop-up untuk mencetak struk.'); return; }
                 const itemsHtml = data.items.map(i => `
                     <tr>
                         <td style="border-bottom:1px solid #ddd;padding:6px 0">${i.nama}</td>
