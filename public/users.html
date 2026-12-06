@@ -168,6 +168,7 @@
                 tbody.innerHTML = users.map(u => {
                     // Jangan sembunyikan akun sendiri, tanda sebagai self
                     const me = Picha.getCurrentUser();
+                    u.name = Picha.esc(u.name); u.email = Picha.esc(u.email); u.avatar = Picha.esc(u.avatar);
                     const isSelf = u.id === me.id;
                     return `
                     <tr class="text-sm">
@@ -255,7 +256,7 @@
                         is_active: $('u-active').checked ? 1 : 0,
                     };
                     const pw = $('u-password');
-                    if (pw && pw.value) data.password = await Picha.sha256(pw.value);
+                    if (pw && pw.value) data.password = pw.value;
                     try {
                         if (id) {
                             if (!data.password) delete data.password; // tidak mengubah jika kosong

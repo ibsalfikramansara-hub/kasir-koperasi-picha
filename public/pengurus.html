@@ -696,7 +696,7 @@
                 // Rekap Penjualan per Penitip (SOP 3.2)
                 const txItems = await Picha.list('transaction_items');
                 const txs = await Picha.list('transactions');
-                const validTxIds = new Set(txs.filter(t => t.status !== 'batal').map(t => t.id));
+                const validTxIds = new Set(txs.filter(t => t.status !== 'dibatalkan').map(t => t.id));
                 const rekapBody = $('consignor-rekap-body');
                 if (rekapBody) {
                     rekapBody.innerHTML = cons.map(c => {

@@ -228,12 +228,8 @@
                 if (user && user.consignor_id) {
                     myConsignor = consignors.find(c => c.id == user.consignor_id);
                 }
-                if (!myConsignor && user) {
-                    myConsignor = consignors.find(c => (c.nama || '').toLowerCase() === (user.name || '').toLowerCase());
-                }
-                if (!myConsignor) {
-                    myConsignor = consignors[0] || null;
-                }
+                // Server hanya mengirim data milik penitip ini; tidak ada fallback ke penitip lain.
+                if (!myConsignor) myConsignor = consignors[0] || null;
 
                 if (myConsignor) {
                     $('pt-consignor-label').textContent = `${myConsignor.kode} — ${myConsignor.nama}`;

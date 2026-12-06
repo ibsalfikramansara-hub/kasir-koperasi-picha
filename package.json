@@ -1,12 +1,11 @@
 {
   "name": "picha-app",
-  "version": "2.0.7",
-  "description": "Sistem Kasir & Inventaris Koperasi Madrasah Picha Mandiri - Offline-First IndexedDB",
-  "main": "server.js",
+  "version": "3.0.0",
+  "description": "Sistem Kasir & Inventaris Koperasi Madrasah Picha Mandiri (Vercel + Upstash Redis)",
   "scripts": {
-    "start": "node server.js",
-    "dev": "node server.js",
-    "test": "node test/test_suite.js"
+    "start": "node scripts/dev-server.js",
+    "dev": "node scripts/dev-server.js",
+    "test": "node test/test_suite.js && node test/api_test.js"
   },
   "keywords": [
     "kasir",
@@ -18,5 +17,8 @@
     "tailwind"
   ],
   "author": "Picha Koperasi Mandiri",
-  "license": "MIT"
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
 }
